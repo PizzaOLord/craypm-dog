@@ -1,0 +1,78 @@
+name: Render short
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+env:
+  VIDEO: 05_roblox_man_on_hill
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install numpy faster-whisper
+      - run: python scripts/prepare.py
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+      - run: npm install --no-audit --no-fund
+      - name: Test stills (stop early if the scene is broken)
+        run: |
+          for f in 30 900 1800; do
+            npx remotion still src/film/index.ts Short stills/frame_$f.png --frame=$f --gl=swangle --timeout=240000
+          done
+      - uses: actions/upload-artifact@v4
+        with: {name: test-stills, path: stills}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          path: |
+            src/film/timing.json
+            build/mix.wav
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/download-artifact@v4
+        with: {name: prep, path: .}
+      - run: npm install --no-audit --no-fund
+      - name: Render chunk ${{ matrix.chunk }}
+        run: |
+          TOTAL=$(node -p "require('./src/film/timing.json').frames")
+          I=${{ matrix.chunk }}
+          FIRST=$(( I * TOTAL / 20 ))
+          LAST=$(( (I + 1) * TOTAL / 20 - 1 ))
+          NAME=$(printf "part_%02d.mp4" $I)
+          npx remotion render src/film/index.ts Short out/$NAME --frames=$FIRST-$LAST --muted --codec=h264 --crf=20 --gl=swangle --concurrency=2 --timeout=240000
+      - uses: actions/upload-artifact@v4
+        with: {name: 'part-${{ matrix.chunk }}', path: out}
+  join:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: prep, path: .}
+      - uses: actions/download-artifact@v4
+        with: {pattern: part-*, path: parts, merge-multiple: true}
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Join parts and add the sound
+        run: |
+          test $(ls parts/part_*.mp4 | wc -l) -eq 20
+          for f in $(ls parts/part_*.mp4 | sort); do echo "file '$f'"; done > list.txt
+          ffmpeg -v error -f concat -safe 0 -i list.txt -i build/mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart man_on_the_hill_720p.mp4
+          ffprobe -v error -show_entries stream=width,height,codec_name -show_entries format=duration man_on_the_hill_720p.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: man-on-the-hill-final, path: man_on_the_hill_720p.mp4}
